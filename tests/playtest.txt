@@ -1,0 +1,92 @@
+# FLUXLINE acceptance playtest (smstest)
+symbols build/fluxline.noi
+
+echo [1] boot: title screen, display on, colourful, music playing
+run 120
+expectvdp display 1
+expect game_state == 0 w1
+expectcolors 10
+psglog shots/title_psg.txt
+run 60
+psgstop
+screenshot shots/00_title.ppm
+
+echo [2] start: countdown on the grid, ships on the start straight
+tap 1
+run 60
+expect game_state == 1 w1
+expectvdp display 1
+expectcolors 10
+expect p_lap == 0 w1
+screenshot shots/01_grid.ppm
+
+echo [3] GO: race starts, thrust accelerates the ship
+waituntil game_state == 2 300 w1
+pacemin 27
+hold 1
+run 180
+expect p_speed > 180
+expect p_lap == 1 w1
+screenshot shots/02_racing.ppm
+
+echo [4] steering: left moves the ship left, right moves it right
+hold 1+left
+run 50
+expect p_lat < 600 s16
+expect steer_frame == 0 w1
+screenshot shots/03_steer_left.ppm
+hold 1+right
+run 60
+expect p_lat > 200 s16
+expect steer_frame == 2 w1
+
+echo [5] wall: holding right into the barrier bounces and costs speed
+run 120
+expect wall_hits >= 1 w1
+expect p_lat <= 1568 s16
+
+echo [6] airbrake: button 2 sheds speed
+hold 1
+run 60
+hold 2
+run 40
+expect p_speed < 180
+hold 1
+
+echo [7] boost pad: teleport onto a pad lane, speed maxes out
+poke p_lat 0 w2
+poke p_latv 0 w2
+waituntil boosts_taken >= 1 2400 w1
+expect p_speed > 230
+expect boost_timer > 0 w1
+screenshot shots/04_boost.ppm
+
+echo [8] the frame budget holds: no overrun storms, the raster split keeps up
+expect late_frames < 60
+expect split_misses < 20 w1
+expectpace 0
+
+echo [9] full race: lap counter, finish, results screen
+waituntil p_lap == 2 6000 w1
+screenshot shots/05_lap2.ppm
+waituntil p_lap == 3 6000 w1
+waituntil game_state == 3 6000 w1
+expect best_lap < 600
+expect p_place >= 1 w1
+expect p_place <= 4 w1
+waituntil game_state == 4 600 w1
+run 40
+expectvdp display 1
+expectcolors 8
+screenshot shots/06_results.ppm
+
+echo [10] results -> title -> race again
+hold none
+run 80
+tap 1
+waituntil game_state == 0 300 w1
+run 30
+tap 1
+waituntil game_state == 1 300 w1
+expect p_lap == 0 w1
+expect race_tenths == 0
