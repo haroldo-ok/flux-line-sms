@@ -1,22 +1,25 @@
 /* ===========================================================================
  * FLUXLINE — an anti-gravity racer for the Sega Master System.
  *
- * The track is a pre-rendered 3D polygon circuit streamed from ROM as tile
- * a VRAM tile cache plus nametable rewrites (trackstream), indexed by the player's position along the track — the
- * simulation drives the picture, never a clock. Ships are pre-rendered 3D
- * models turned into sprites and placed on the road through a per-position
- * "sidecar" table of where the centreline lands on screen at fixed distances.
+ * Tracks are sequences of reusable PIECES (straights, curves, hairpins,
+ * crests, loops, corkscrews). Each piece was built from 3D polygons and
+ * pre-rendered once; its video streams from ROM into a VRAM tile cache plus
+ * nametable rewrites (trackstream), stepped by the player's position along
+ * the track -- the simulation drives the picture, never a clock. Every piece
+ * starts and ends on the same junction view, so pieces play in any order.
+ * Each track has its own palette. Ships are pre-rendered 3D models as
+ * sprites, placed on the road through a per-frame "sidecar" projection table.
  *
- * Screen:  rows 0-1   HUD (h-scroll locked)
- *          rows 2-10  sky + mountains, h-scrolled with the camera's heading
- *          rows 11-21 the streamed 256x88 track window (scroll reset by a
- *                     line interrupt at line 86)
+ * Screen:  rows 0-1   HUD
+ *          rows 2-21  the streamed 256x160 view (sky included: it rolls and
+ *                     flips with the camera in loops and corkscrews)
  *          rows 22-23 speed bar
  * ========================================================================= */
 #include <string.h>
 #include "SMSlib.h"
 #include "trackstream.h"
-#include "track_tables.h"
+#include "game_data.h"
+#include "music.h"
 #include "assets.h"
 #include "banks.h"
 
@@ -28,10 +31,11 @@ __sfr __at 0x7E VCounter;
 #define WALL      (6 * 256 + 32)      /* lateral limit, 1/256 m */
 #define MAXSPD    228                 /* 1/256 m per frame */
 #define BOOSTSPD  255
-#define WIN_Y     88                  /* screen y of the video window */
-#define TRACK_MASK (TRACK_LEN - 1)
+#define WIN_Y     (WIN_TILE_Y * 8)    /* screen y of the video window */
+#define PAD_LEN   8
+#define MAXPADS   8
 
-enum { ST_TITLE, ST_COUNTDOWN, ST_RACE, ST_FINISHED, ST_RESULTS };
+enum { ST_TITLE, ST_COUNTDOWN, ST_RACE, ST_FINISHED, ST_RESULTS, ST_SELECT };
 
 /* ---- state (file-scope globals so the test harness can read them) ---- */
 unsigned char game_state;
@@ -66,14 +70,28 @@ typedef struct {
 } Opp;
 Opp opp[NOPP];
 
-volatile unsigned char vram_busy;
-unsigned char sky_scroll;
-unsigned int  cam_pos;        /* camera (= video) position the sprites use */
+/* ---- the selected track, expanded into RAM at race start ---- */
+unsigned char cur_track;
+unsigned int  lap_len;
+signed char   trk_curv[MAXLAP];               /* yaw curvature per metre (+ = left) */
+unsigned char trk_padzone[(MAXLAP >> 3) + 2];   /* pad index+1 per 8 m */
+unsigned int  trk_pad_pos[MAXPADS];
+int           trk_pad_lat[MAXPADS];
 
-/* sidecar record for the displayed camera */
-typedef struct { int x; unsigned char y, sc; } Sample;
-Sample side[NSAMPLES];
-unsigned int side_pos = 0xffff;
+/* ---- piece cursor: what the camera is showing ---- */
+unsigned char pc_idx;         /* index into the track's piece list */
+unsigned char pc_piece;       /* piece type being played */
+unsigned char pc_k;           /* metre (frame) inside that piece */
+unsigned int  cam_pos;        /* camera position along the lap (m) */
+unsigned int  pieces_played;
+
+/* sidecar record for the displayed frame: screen point of the centreline at
+ * each sample distance, and the screen vector of 1 m to the right (x4) */
+typedef struct { int x, y; signed char lx, ly; } Sample;
+
+
+volatile unsigned int vbl_count;
+static void frame_isr(void) { vbl_count++; }
 
 /* ---------------------------------------------------------------- sound */
 static void psg_tone(unsigned char ch, unsigned int period)
@@ -86,58 +104,105 @@ static void psg_vol(unsigned char ch, unsigned char att)
     PSGPort = 0x90 | (ch << 5) | (att & 0x0F);
 }
 
-/* 4 bars x 16 steps, A-minor synthwave: roots and arpeggios */
-static const unsigned char bar_root[8]  = { 45, 45, 41, 43, 45, 45, 48, 40 };
-static const unsigned char bar_arp[8][4] = {
-    {69, 72, 76, 72}, {69, 72, 76, 79}, {65, 69, 72, 69}, {67, 71, 74, 71},
-    {69, 72, 76, 72}, {69, 72, 76, 81}, {67, 72, 76, 72}, {64, 68, 71, 76} };
-static const unsigned char lead_line[32] = {   /* 2 bars of melody, 8th notes */
-    81, 0, 79, 76, 0, 76, 79, 81,   84, 0, 83, 79, 0, 76, 74, 76,
-    77, 0, 76, 72, 0, 72, 74, 76,   74, 0, 71, 68, 0, 71, 74, 76 };
-
-unsigned char mus_on, mus_tick, mus_step, mus_bar;
-unsigned char lead_att, bass_att, arp_att;
+/* ---- music: data-driven 4-channel player (songs from tools/music.py) ----
+ * ch0 lead, ch1 bass, ch2 harmony (only when the engine isn't using ch2),
+ * ch3 noise drums (the noise SFX take priority over the drums). */
+typedef struct { const unsigned char *p; unsigned char wait, att, dcnt; } MChan;
+MChan mch[3];
+const unsigned char *drum_p;
+unsigned char drum_wait, drum_att, drum_dec;
+const Song *cur_song;
+unsigned char cur_song_id = 0xff;
+unsigned char mus_on, mus_tick;
 unsigned char sfx_noise, sfx_noise_att, sfx_beep;
-unsigned char music_bars_lead;
+unsigned int  snd_last_vbl;
+unsigned char ch2_busy;            /* engine owns ch2 */
+unsigned char mus_tempo, env_dec0, env_dec1, env_dec2, env_floor0, env_floor1, env_floor2;
 
 static void sound_stop(void)
 {
     psg_vol(0, 15); psg_vol(1, 15); psg_vol(2, 15); psg_vol(3, 15);
-    mus_on = 0; sfx_noise = 0; sfx_beep = 0;
+    mus_on = 0; sfx_noise = 0; sfx_beep = 0; cur_song_id = 0xff;
+}
+
+static void music_start(unsigned char id)
+{
+    unsigned char c;
+    if (id == cur_song_id && mus_on) return;
+    cur_song_id = id;
+    cur_song = &songs[id];
+    for (c = 0; c < 3; c++) {
+        mch[c].p = cur_song->ch[c]; mch[c].wait = 1; mch[c].att = 15; mch[c].dcnt = 0;
+        psg_vol(c, 15);
+    }
+    drum_p = cur_song->ch[3]; drum_wait = 1; drum_att = 15;
+    mus_tempo = cur_song->tempo;
+    env_dec0 = cur_song->ins[0][1]; env_floor0 = cur_song->ins[0][2];
+    env_dec1 = cur_song->ins[1][1]; env_floor1 = cur_song->ins[1][2];
+    env_dec2 = cur_song->ins[2][1]; env_floor2 = cur_song->ins[2][2];
+    psg_vol(3, 15);
+    mus_tick = 0;
+    mus_on = 1;
+}
+
+/* one 16th-note step: advance every channel's stream */
+static void music_step(void)
+{
+    unsigned char c, b;
+    MChan *m = mch;
+    for (c = 0; c < 3; c++, m++) {
+        if (!m->p || --m->wait) continue;
+        b = *m->p++;
+        if (b == 0xFF) { m->p = cur_song->ch[c]; b = *m->p++; }
+        m->wait = *m->p++;
+        if (b < 0x60) {
+            if (!(c == 0 && sfx_beep) && !(c == 2 && ch2_busy)) psg_tone(c, note_period[b]);
+            m->att = cur_song->ins[c][0]; m->dcnt = 0;
+        } else m->att = 15;                         /* rest */
+    }
+    if (drum_p && !--drum_wait) {
+        b = *drum_p++;
+        if (b == 0xFF) { drum_p = cur_song->ch[3]; b = *drum_p++; }
+        drum_wait = *drum_p++;
+        if (b >= 0x61 && b <= 0x64 && !sfx_noise) {
+            static const unsigned char dmode[4] = { 0xE6, 0xE5, 0xE4, 0xE4 };   /* white noise, rate */
+            static const unsigned char datt[4]  = { 1, 2, 7, 6 };
+            static const unsigned char ddec[4]  = { 2, 1, 3, 1 };
+            b -= 0x61;
+            PSGPort = dmode[b];
+            drum_att = datt[b]; drum_dec = ddec[b];
+        }
+    }
+}
+
+/* envelope parameters copied out of the song header (flat globals are
+ * much cheaper than struct/pointer access in SDCC code) */
+#define ENV(c) if (mch[c].att < env_floor##c && ++mch[c].dcnt >= env_dec##c) { mch[c].dcnt = 0; mch[c].att++; }
+static void music_frame(void)
+{
+    if (++mus_tick >= mus_tempo) { mus_tick = 0; music_step(); }
+    ENV(0) ENV(1) ENV(2)
+    if (drum_att < 15) { drum_att += drum_dec; if (drum_att > 15) drum_att = 15; }
 }
 
 static void sfx_wall(void)  { sfx_noise = 12; sfx_noise_att = 3; PSGPort = 0xE0 | 0x05; }
 static void sfx_boost(void) { sfx_noise = 30; sfx_noise_att = 4; PSGPort = 0xE0 | 0x04; }
 static void sfx_bump(void)  { sfx_noise = 6;  sfx_noise_att = 5; PSGPort = 0xE0 | 0x06; }
 
+/* once per game-loop pass; catches up on frames a slow pass skipped so the
+ * tempo never drags */
 static void sound_frame(unsigned char engine)
 {
-    /* music: ch0 lead/arp, ch1 bass */
+    unsigned char n = (unsigned char)(vbl_count - snd_last_vbl);
+    snd_last_vbl = vbl_count;
+    if (n == 0) n = 1; else if (n > 4) n = 4;
+    ch2_busy = engine;
     if (mus_on) {
-        if (++mus_tick >= 7) {
-            unsigned char bar, root, n;
-            mus_tick = 0;
-            bar = mus_bar & 7;
-            root = bar_root[bar];
-            n = (mus_step & 1) ? root + 12 : root;
-            if ((mus_step & 3) != 3) { psg_tone(1, note_period[n]); bass_att = 3; }
-            if (!sfx_beep) {
-                if (music_bars_lead && (mus_bar & 8)) {
-                    if (!(mus_step & 1)) {
-                        n = lead_line[(((mus_bar & 3) << 3) | (mus_step >> 1)) & 31];
-                        if (n) { psg_tone(0, note_period[n]); lead_att = 2; }
-                    }
-                } else {
-                    psg_tone(0, note_period[bar_arp[bar][mus_step & 3] + ((mus_step & 8) ? 12 : 0)]);
-                    lead_att = 5;
-                }
-            }
-            if (++mus_step >= 16) { mus_step = 0; mus_bar++; }
-        }
-        if (!sfx_beep) psg_vol(0, lead_att);
-        psg_vol(1, bass_att);
-        if (lead_att < 10 && (frame_no & 1)) lead_att++;
-        if (bass_att < 9 && (frame_no & 3) == 0) bass_att++;
+        while (n--) music_frame();
+        if (!sfx_beep) psg_vol(0, mch[0].att);
+        psg_vol(1, mch[1].att);
+        if (!engine) psg_vol(2, mch[2].p ? mch[2].att : 15);
+        if (!sfx_noise) psg_vol(3, drum_att);
     }
     if (sfx_beep) { sfx_beep--; if (!sfx_beep) psg_vol(0, 15); }
     /* engine whine on ch2 */
@@ -146,7 +211,7 @@ static void sound_frame(unsigned char engine)
         if (boost_timer) per -= (frame_no & 2) ? 24 : 0;
         psg_tone(2, per);
         psg_vol(2, 10);
-    } else psg_vol(2, 15);
+    } else if (!mus_on) psg_vol(2, 15);
     /* noise SFX */
     if (sfx_noise) {
         psg_vol(3, sfx_noise_att);
@@ -161,21 +226,7 @@ static void beep(unsigned char note, unsigned char len)
 }
 
 /* ---------------------------------------------------------------- VRAM helpers */
-unsigned char split_missed, split_misses;
-unsigned int late_frames;
-volatile unsigned int vbl_count;
-static void frame_isr(void) { vbl_count++; }
-
-unsigned int line_irqs;
-static void line_isr(void)
-{
-    line_irqs++;
-    /* window + bottom rows always sit at scroll 0; sky scroll is set in VBlank.
-     * Never touch the VDP while the main thread is mid-transfer (shared
-     * address latch) -- the main loop applies a missed split itself. */
-    if (!vram_busy) INLINE_SMS_setBGScrollX(0);
-    else split_missed = 1;
-}
+unsigned int late_frames, last_vbl;
 
 static void hud_putc(unsigned char x, unsigned char y, char c)
 {
@@ -216,9 +267,8 @@ static void load_title_screen(void)
     const unsigned char *b = (const unsigned char *)0x8000;
     unsigned int n;
     SMS_displayOff();
-    SMS_disableLineInterrupt();
-    SMS_VDPturnOffFeature(VDPFEATURE_LOCKHSCROLL);
     SMS_setBGScrollX(0);
+    SMS_useFirstHalfTilesforSprites(0);     /* menu sprites live in tiles 256+ */
     SMS_initSprites(); SMS_finalizeSprites(); SMS_copySpritestoSAT();
     SMS_mapROMBank(TITLE_BANK);
     SMS_loadBGPalette(b);
@@ -231,18 +281,17 @@ static void load_title_screen(void)
 }
 
 /* ---------------------------------------------------------------- sidecar */
-static void load_side(unsigned int pos)
+/* map the displayed frame's sidecar record and point at it (read in place:
+ * nothing else touches the ROM slot until the sprites are drawn) */
+const Sample *side;
+static void load_side(void)
 {
-    if (pos == side_pos) return;
-    side_pos = pos;
-    SMS_mapROMBank(SIDE_BANK0 + (pos >> 7));
-    memcpy(side, (const void *)(0x8000 + ((pos & 127) << 7) + 8), sizeof side);
+    unsigned int g = piece_frame0[pc_piece] + pc_k;
+    SMS_mapROMBank(SIDE_BANK0 + (g >> 7));
+    side = (const Sample *)(0x8000 + ((g & 127) << 7) + 8);
 }
 
-/* project a point d metres (+frac/256) ahead of the camera, lateral lat (1/256 m) */
 int pj_x, pj_y;
-unsigned char pj_sc;
-
 /* 8x8 -> 16 unsigned multiply (SDCC's generic one is ~4x slower) */
 static unsigned int umul8(unsigned char a, unsigned char b) __naked __sdcccall(1)
 {
@@ -264,28 +313,82 @@ static unsigned int umul8(unsigned char a, unsigned char b) __naked __sdcccall(1
     __endasm;
 }
 
-/* nearest sidecar sample for distance d; lateral offset scaled by the
- * road's px-per-metre at that distance */
+/* signed 8x8 -> 16 multiply, result >> 5:  (lat8 * l) / 32  in pixels.
+ * lat8 = lateral offset in 1/8 m, l = screen px per metre x4 */
+static int smul8_sr5(signed char a, signed char b) __naked __sdcccall(1)
+{
+    (void)a; (void)b;
+    __asm
+    ; a in A, b in L
+    ld   c, a
+    xor  l              ; sign of the result in bit 7
+    ld   b, a
+    ld   a, c
+    or   a
+    jp   p, 51001$
+    neg
+51001$:
+    ld   c, a           ; |a|
+    ld   a, l
+    or   a
+    jp   p, 51002$
+    neg
+51002$:
+    ld   e, a
+    ld   d, #0          ; DE = |b|
+    ld   hl, #0
+    ld   a, c
+    push bc
+    ld   b, #8
+51003$:
+    add  hl, hl
+    rla
+    jr   nc, 51004$
+    add  hl, de
+51004$:
+    djnz 51003$
+    pop  bc
+    ; >> 5
+    ld   a, l
+    srl  h
+    rra
+    srl  h
+    rra
+    srl  h
+    rra
+    srl  h
+    rra
+    srl  h
+    rra
+    ld   e, a
+    ld   d, h
+    bit  7, b
+    ret  z
+    xor  a
+    sub  e
+    ld   e, a
+    sbc  a, a
+    sub  d
+    ld   d, a
+    ret
+    __endasm;
+}
+
+/* nearest sidecar sample for distance d; the lateral offset follows the
+ * road's own right-vector on screen (it rotates in loops and corkscrews) */
+signed char pj_lat8;
 static unsigned char project(unsigned char d, int lat)
 {
-    Sample *sp;
-    unsigned char k, l8;
-    unsigned int off;
-    if (d < 7 || d >= 112) return 0;
+    const Sample *sp;
+    unsigned char k;
+    pj_lat8 = (signed char)(lat >> 5);            /* 1/8 m, |lat| < 7 m */
+    if (d >= 48) return 0;
     k = d_k[d];
-    if (d_t[d] >= 8) k++;
+    if (k == 255) return 0;
     sp = &side[k];
-    pj_x = sp->x; pj_y = sp->y; pj_sc = sp->sc;
-    /* lat (1/256 m) -> 1/8 m units; px = lat8 * sc(px/m*4) / 32 */
-    if (lat >= 0) {
-        l8 = (unsigned char)((unsigned int)lat >> 5);
-        off = umul8(l8, pj_sc);
-        pj_x += (int)(off >> 5);
-    } else {
-        l8 = (unsigned char)((unsigned int)(-lat) >> 5);
-        off = umul8(l8, pj_sc);
-        pj_x -= (int)(off >> 5);
-    }
+    if (sp->x < -200 || sp->x > 456) return 0;
+    pj_x = sp->x + smul8_sr5(pj_lat8, sp->lx);
+    pj_y = sp->y + smul8_sr5(pj_lat8, sp->ly);
     return 1;
 }
 
@@ -352,7 +455,7 @@ static void put_fast(void) __naked
 
 static void put_meta(int x, int y, unsigned char tile, unsigned char w, unsigned char h)
 {
-    unsigned char c, bx, by, xx, n;
+    unsigned char c, by, xx, n;
     unsigned char *py, *pxt;
     if (y < 0 || y > 184) return;
     by = (unsigned char)y;
@@ -453,8 +556,8 @@ static void draw_ships(void)
     spr_begin();
     ds_d[0] = SHIP_D; ds_w[0] = 255; n = 1;
     for (i = 0; i < NOPP; i++) {
-        dd = (opp[i].pos - cam_pos) & TRACK_MASK;
-        if (dd >= 7 && dd < 112) { ds_d[n] = (unsigned char)dd; ds_w[n] = i; n++; }
+        dd = opp[i].pos >= cam_pos ? opp[i].pos - cam_pos : opp[i].pos + lap_len - cam_pos;
+        if (dd >= 7 && dd <= VIEW_D) { ds_d[n] = (unsigned char)dd; ds_w[n] = i; n++; }
     }
     for (i = 1; i < n; i++) {           /* nearest first = top priority */
         td = ds_d[i]; tw = ds_w[i];
@@ -466,10 +569,11 @@ static void draw_ships(void)
         if (w == 255) { kind = 0; lat = p_lat; tile = SPR_PLAYER0 + (steer_frame << 3); }
         else {
             lat = opp[w].lat;
-            kind = d < 21 ? 1 : d < 38 ? 2 : 3;
+            kind = d < 18 ? 1 : d < 30 ? 2 : 3;
             tile = opp_tile[w][kind - 1];
         }
         if (!project(d, lat)) continue;
+        if (pj_y < 0 || pj_y > 166) continue;         /* outside the view window */
         pj_y += WIN_Y - kind_ay[kind];
         if (!kind) {
             if (shake) pj_y += (shake & 1) ? 1 : -1;
@@ -486,7 +590,7 @@ static void draw_player_only(void)
 {
     unsigned char r, c, x, y, t, *py, *pxt;
     int xi;
-    if (pl_cnt != 8 || !project(SHIP_D, p_lat)) { draw_ships(); return; }
+    if (pl_cnt != 8 || !project(SHIP_D, p_lat) || pj_y < 0 || pj_y > 166) { draw_ships(); return; }
     xi = pj_x - PLAYER_AX;
     if (xi < 0 || xi > 224) { draw_ships(); return; }
     y = (unsigned char)(WIN_Y + pj_y - PLAYER_AY) - 1;
@@ -503,16 +607,36 @@ static void draw_player_only(void)
 /* ---------------------------------------------------------------- race setup */
 static void build_race_tilemap(void)
 {
-    unsigned char x, y;
-    static const unsigned char skyrow[7] = {0, 0, 1, 2, 3, 4, 4};
-    for (y = 0; y < 24; y++) {
-        SMS_setNextTileatXY(0, y);
-        for (x = 0; x < 32; x++) {
-            if (y >= 2 && y <= 8)        SMS_setTile(SKY0 + skyrow[y - 2]);
-            else if (y == 9 || y == 10)  SMS_setTile(MTN0 + (y - 9) * 8 + (x & 7));
-            else if (y >= WIN_TILE_Y && y < WIN_TILE_Y + VID_TH) SMS_setTile(0);
-            else SMS_setTile(0);
+    unsigned char y, x;
+    for (y = 0; y < 24; y++) {               /* HUD + bar rows blank; the view */
+        SMS_setNextTileatXY(0, y);           /* rows are written by ts_load_J  */
+        for (x = 0; x < 32; x++) SMS_setTile(0);
+    }
+}
+
+/* expand the selected track's piece list into per-metre RAM tables */
+static void build_track(void)
+{
+    unsigned char i, n, pid, np = 0;
+    unsigned int pos = 0, k, L;
+    const signed char *c;
+    n = track_npieces[cur_track];
+    lap_len = track_len[cur_track];
+    memset(trk_padzone, 0, sizeof trk_padzone);
+    for (i = 0; i < n; i++) {
+        pid = track_pieces[cur_track][i];
+        L = piece_len[pid];
+        c = &piece_curv[piece_curv_ofs[pid]];
+        for (k = 0; k < L; k++) trk_curv[pos + k] = c[k];
+        if (piece_pad_s[pid] != 255 && np < MAXPADS) {
+            unsigned int pp = pos + piece_pad_s[pid];
+            trk_pad_pos[np] = pp;
+            trk_pad_lat[np] = piece_pad_lat[pid];
+            np++;
+            trk_padzone[pp >> 3] = np;
+            trk_padzone[(pp + PAD_LEN - 1) >> 3] = np;
         }
+        pos += L;
     }
 }
 
@@ -522,7 +646,7 @@ static void place_grid(void)
     static const unsigned char bases[NOPP] = { 246, 240, 233 };
     unsigned char i;
     for (i = 0; i < NOPP; i++) {
-        opp[i].pos = TRACK_LEN - 8 - 7 * i;
+        opp[i].pos = SHIP_D + 7 + 7 * i;       /* rivals line up ahead of you */
         opp[i].frac = 0; opp[i].lap = 0;
         opp[i].speed = 0;
         opp[i].lat = (i & 1) ? 768 : -768;
@@ -530,62 +654,77 @@ static void place_grid(void)
         opp[i].lane_off = lanes[i] * 300;
         opp[i].boost = 0;
     }
-    p_pos = TRACK_LEN - 29; p_frac = 0; p_speed = 0;
+    p_pos = SHIP_D; p_frac = 0; p_speed = 0;   /* camera at the start of piece 0 */
     p_lat = 768; p_latv = 0; p_lap = 0;
     boost_timer = 0; shake = 0; wall_hits = 0; boosts_taken = 0;
     t_sub = t_tenth = t_sec = t_min = 0;
     lap_tenths = 0; best_lap = 0xffff; race_tenths = 0;
     steer_frame = 1; p_place = 4;
+    late_frames = 0;
 }
 
 static void enter_race(void)
 {
-    static const unsigned char zero_tile[32] = {0};
     SMS_displayOff();
-    SMS_disableLineInterrupt();
-    SMS_setBGScrollX(0);
-    SMS_loadBGPalette(race_bg_pal);
+    SMS_useFirstHalfTilesforSprites(1);
+    SMS_loadBGPalette(track_pal[cur_track]);
     SMS_loadSpritePalette(spr_pal);
     SMS_loadTiles(race_tiles, 0, RACE_TILES * 32);
-    (void)zero_tile;
     build_race_tilemap();
+    build_track();
     place_grid();
-    cam_pos = (p_pos - SHIP_D) & TRACK_MASK;     /* == VID_START */
-    ts_load_start();
-    side_pos = 0xffff;
-    load_side(cam_pos);
-    sky_scroll = track_scroll[cam_pos];
-    SMS_VDPturnOnFeature(VDPFEATURE_LOCKHSCROLL);
-    SMS_setBGScrollX(sky_scroll);
+    ts_load_J();
+    pc_idx = 0; pc_k = 0; cam_pos = 0; pieces_played = 0;
+    pc_piece = track_pieces[cur_track][0];
+    ts_begin(pc_piece);
+    load_side();
     hud_reset();
     hud_print(1, 0, "LAP");
     hud_print(11, 0, "POS");
     draw_ships();
     spr_to_sat();
-    SMS_setLineCounter(86);
-    SMS_enableLineInterrupt();
     SMS_setBackdropColor(0);
     SMS_displayOn();
     game_state = ST_COUNTDOWN;
+    last_vbl = vbl_count;
     countdown = 4;
     state_timer = 0;
-    mus_on = 0;
+    sound_stop();
+}
+
+/* one metre of camera travel: play the next step, roll on to the next piece */
+static void advance_camera(void)
+{
+    ts_apply();
+    if (++cam_pos >= lap_len) cam_pos = 0;
+    if (++pc_k >= piece_len[pc_piece]) {
+        pc_k = 0;
+        if (++pc_idx >= track_npieces[cur_track]) pc_idx = 0;
+        pc_piece = track_pieces[cur_track][pc_idx];
+        ts_begin(pc_piece);
+        pieces_played++;
+    }
 }
 
 /* ---------------------------------------------------------------- simulation */
+/* lap position measured from the start/finish gate */
+static unsigned int rel_pos(unsigned int pos)
+{
+    return pos >= LINE_POS ? pos - LINE_POS : pos + lap_len - LINE_POS;
+}
 static unsigned int progress(unsigned char lap, unsigned int pos)
 {
-    return ((unsigned int)(unsigned char)(lap << 3) << 8) + pos;
+    return ((unsigned int)(unsigned char)(lap << 4) << 8) + rel_pos(pos);
 }
 
 static void check_pads(unsigned int pos, int lat, unsigned char *boost, unsigned int *speed, unsigned char is_player)
 {
-    unsigned char k = pad_zone[pos >> 3];
+    unsigned char k = trk_padzone[pos >> 3];
     if (!k) return;
     k--;
     {
-        if ((unsigned int)(pos - pad_pos[k]) < PAD_LEN) {
-            int dl = lat - (pad_lat[k] << 4);
+        if ((unsigned int)(pos - trk_pad_pos[k]) < PAD_LEN) {
+            int dl = lat - (trk_pad_lat[k] << 4);
             if (dl > -400 && dl < 400 && *boost < 60) {
                 *boost = 90;
                 *speed = BOOSTSPD;
@@ -605,7 +744,7 @@ static void tick_clock(void)
 
 static void player_physics(unsigned char autopilot)
 {
-    unsigned int old = p_pos, adv;
+    unsigned int old = rel_pos(p_pos), adv;
     unsigned char maxs = boost_timer ? BOOSTSPD : MAXSPD;
     unsigned char thrust = autopilot || (keys & PORT_A_KEY_1);
     unsigned char brake = !autopilot && (keys & PORT_A_KEY_2);
@@ -634,7 +773,7 @@ static void player_physics(unsigned char autopilot)
         if (p_lat > 64) p_latv -= 3; else if (p_lat < -64) p_latv += 3;
     }
     /* centrifugal push toward the outside of the curve (+curv = left turn) */
-    q = track_curv[p_pos];
+    q = trk_curv[p_pos];
     v = p_speed >> 1;
     {
         unsigned char v2 = (unsigned char)(umul8((unsigned char)v, (unsigned char)v) >> 8);
@@ -655,8 +794,9 @@ static void player_physics(unsigned char autopilot)
 
     adv = p_frac + p_speed;
     p_frac = (unsigned char)adv;
-    p_pos = (p_pos + (adv >> 8)) & TRACK_MASK;
-    if (p_pos < old) {                    /* crossed the line */
+    p_pos += adv >> 8;
+    if (p_pos >= lap_len) p_pos -= lap_len;
+    if (rel_pos(p_pos) < old) {           /* crossed the start/finish gate */
         if (p_lap >= 1 && lap_tenths < best_lap) best_lap = lap_tenths;
         p_lap++;
         lap_tenths = 0;
@@ -674,7 +814,8 @@ static void opp_physics(void)
     unsigned int pp = progress(p_lap, p_pos), op, old, adv;
     for (i = 0; i < NOPP; i++) {
         memcpy(&co, &opp[i], sizeof(Opp));
-        q = track_curv[(co.pos + 24) & TRACK_MASK];
+        old = co.pos + 24; if (old >= lap_len) old -= lap_len;
+        q = trk_curv[old];
         aq = q < 0 ? -q : q;
         tmax = co.base - (((aq << 2) + aq) >> 3);
         diff = (int)(progress(co.lap, co.pos) - pp);
@@ -688,12 +829,13 @@ static void opp_physics(void)
         tl = co.lane_off - (((int)q << 3) + ((int)q << 2));
         if (tl > 1400) tl = 1400; else if (tl < -1400) tl = -1400;
         if (co.lat < tl - 20) co.lat += 20; else if (co.lat > tl + 20) co.lat -= 20;
-        if (pad_zone[co.pos >> 3]) check_pads(co.pos, co.lat, &co.boost, &co.speed, 0);
-        old = co.pos;
+        if (trk_padzone[co.pos >> 3]) check_pads(co.pos, co.lat, &co.boost, &co.speed, 0);
+        old = rel_pos(co.pos);
         adv = co.frac + (co.speed << 1);      /* AI ticks at 30 Hz: double step */
         co.frac = (unsigned char)adv;
-        co.pos = (co.pos + (adv >> 8)) & TRACK_MASK;
-        if (co.pos < old) co.lap++;
+        co.pos += adv >> 8;
+        if (co.pos >= lap_len) co.pos -= lap_len;
+        if (rel_pos(co.pos) < old) co.lap++;
         /* contact with the player */
         op = progress(co.lap, co.pos);
         dd = (int)(op - pp);
@@ -765,9 +907,9 @@ static void title_screen(void)
 {
     load_title_screen();
     ui_print(6, 9, "ANTI-GRAVITY RACING", 0);
-    ui_print(5, 23, "3 LAPS - NEON CAUSEWAY", 0);
+    ui_print(2, 23, "4 CIRCUITS-LOOPS-CORKSCREWS", 0);
     SMS_displayOn();
-    mus_on = 1; mus_bar = 0; mus_step = 0; music_bars_lead = 1;
+    music_start(SONG_MENU);
     state_timer = 0;
     for (;;) {
         keys_prev = keys;
@@ -780,6 +922,89 @@ static void title_screen(void)
         if (state_timer > 20 && (keys & PORT_A_KEY_1) && !(keys_prev & PORT_A_KEY_1)) break;
     }
     sound_stop();
+}
+
+/* ---------------------------------------------------------------- track select */
+static void load_thumb(void)
+{
+    /* 64x40 preview cut from the track's real pre-rendered footage; drawn as
+     * sprites with the sprite palette set to the track's own palette */
+    const unsigned char *t;
+    SMS_mapROMBank(THUMB_BANK);
+    t = (const unsigned char *)(0x8000 + cur_track * THUMB_STRIDE);
+    SMS_loadSpritePalette(t);
+    SMS_loadTiles(t + 16, 448 - THUMB_TILES, THUMB_TILES * 32);
+}
+
+static void draw_thumb(void)
+{
+    unsigned char r, c, t = (unsigned char)(448 - 256 - THUMB_TILES);
+    SMS_initSprites();
+    for (r = 0; r < 5; r++)
+        for (c = 0; c < 8; c++)
+            SMS_addSprite(96 + (c << 3), 108 + (r << 3), t++);
+    SMS_finalizeSprites();
+}
+
+static void select_text(void)
+{
+    char buf[24];
+    unsigned char n, i;
+    ui_print(4, 19, "                        ", 0);
+    n = strlen(track_name[cur_track]);
+    i = 16 - ((n + 4) >> 1);
+    buf[0] = '-'; buf[1] = ' ';
+    strcpy(buf + 2, track_name[cur_track]);
+    buf[n + 2] = ' '; buf[n + 3] = '-'; buf[n + 4] = 0;
+    ui_print(i, 19, buf, 1);
+    ui_print(4, 20, "                        ", 0);
+    n = strlen(track_sub[cur_track]);
+    ui_print(16 - (n >> 1), 20, track_sub[cur_track], 0);
+    ui_print(4, 21, "                        ", 0);
+    n = strlen(song_name[SONG_TRACK0 + cur_track]) + 7;
+    i = 16 - (n >> 1);
+    ui_print(i, 21, "MUSIC", 0);
+    ui_print(i + 7, 21, song_name[SONG_TRACK0 + cur_track], 1);
+}
+
+/* returns 1 to race, 0 to go back to the title */
+static unsigned char track_select(void)
+{
+    unsigned char y, go = 0, redraw = 1;
+    load_title_screen();
+    for (y = 11; y < 23; y++) ui_print(4, y, "                        ", 0);
+    ui_print(9, 12, "SELECT CIRCUIT", 1);
+    ui_print(5, 22, "1 RACE  2 BACK  ARROWS", 0);
+    SMS_displayOn();
+    game_state = ST_SELECT;
+    state_timer = 0;
+    sound_stop();
+    for (;;) {
+        keys_prev = keys;
+        keys = SMS_getKeysStatus();
+        sound_frame(0);
+        if (redraw) draw_thumb();
+        SMS_waitForVBlank();
+        frame_no++; state_timer++;
+        if (redraw) {
+            SMS_displayOff();          /* palette + tiles + text in one go */
+            load_thumb();
+            SMS_copySpritestoSAT();
+            select_text();
+            SMS_displayOn();
+            music_start(SONG_TRACK0 + cur_track);   /* preview the circuit's tune */
+            redraw = 0;
+        }
+        if (state_timer < 15) continue;
+        if ((keys & PORT_A_KEY_RIGHT) && !(keys_prev & PORT_A_KEY_RIGHT)) {
+            cur_track = (cur_track + 1) % NTRACKS; redraw = 1; beep(76, 4);
+        } else if ((keys & PORT_A_KEY_LEFT) && !(keys_prev & PORT_A_KEY_LEFT)) {
+            cur_track = cur_track ? cur_track - 1 : NTRACKS - 1; redraw = 1; beep(76, 4);
+        } else if ((keys & PORT_A_KEY_1) && !(keys_prev & PORT_A_KEY_1)) { go = 1; break; }
+        else if ((keys & PORT_A_KEY_2) && !(keys_prev & PORT_A_KEY_2)) break;
+    }
+    sound_stop();
+    return go;
 }
 
 static void fmt_time(char *b, unsigned int tenths)
@@ -797,13 +1022,14 @@ static void results_screen(void)
     unsigned char y;
     load_title_screen();
     for (y = 11; y < 23; y++) ui_print(4, y, "                        ", 0);
-    ui_print(8, 12, p_place == 1 ? "YOU WIN THE CUP!" : "RACE COMPLETE", 1);
-    ui_print(7, 14, "POSITION", 0); ui_print(19, 14, places[p_place - 1], 1);
-    ui_print(7, 16, "RACE TIME", 0); fmt_time(buf, race_tenths); ui_print(19, 16, buf, 1);
-    ui_print(7, 18, "BEST LAP", 0); fmt_time(buf, best_lap); ui_print(19, 18, buf, 1);
-    ui_print(7, 20, "WALL HITS", 0); buf[0] = '0' + wall_hits / 10 % 10; buf[1] = '0' + wall_hits % 10; buf[2] = 0; ui_print(19, 20, buf, 1);
+    ui_print(16 - (strlen(track_name[cur_track]) >> 1), 12, track_name[cur_track], 0);
+    ui_print(8, 13, p_place == 1 ? "YOU WIN THE CUP!" : "RACE COMPLETE", 1);
+    ui_print(7, 15, "POSITION", 0); ui_print(19, 15, places[p_place - 1], 1);
+    ui_print(7, 17, "RACE TIME", 0); fmt_time(buf, race_tenths); ui_print(19, 17, buf, 1);
+    ui_print(7, 19, "BEST LAP", 0); fmt_time(buf, best_lap); ui_print(19, 19, buf, 1);
+    ui_print(7, 21, "WALL HITS", 0); buf[0] = '0' + wall_hits / 10 % 10; buf[1] = '0' + wall_hits % 10; buf[2] = 0; ui_print(19, 21, buf, 1);
     SMS_displayOn();
-    mus_on = 1; mus_bar = 0; mus_step = 0; music_bars_lead = 0;
+    music_start(SONG_MENU);
     state_timer = 0;
     game_state = ST_RESULTS;
     for (;;) {
@@ -831,7 +1057,7 @@ static void race(void)
         if (game_state == ST_COUNTDOWN) {
             if (state_timer % 60 == 1) {
                 countdown--;
-                if (countdown) beep(72, 10); else { beep(84, 24); game_state = ST_RACE; mus_on = 1; mus_bar = 0; mus_step = 0; music_bars_lead = 1; }
+                if (countdown) beep(72, 10); else { beep(84, 24); game_state = ST_RACE; music_start(SONG_TRACK0 + cur_track); }
             }
             /* rev the engine on the grid */
             if (keys & PORT_A_KEY_1) { if (p_speed < 120) p_speed += 3; } else if (p_speed > 2) p_speed -= 3; else p_speed = 0;
@@ -848,30 +1074,21 @@ static void race(void)
             if (state_timer > 150) break;
         }
 
-        cam_pos = (VID_START + ts_step) & TRACK_MASK;
-        load_side(cam_pos);
+        load_side();
         if (race_draw && (frame_no & 1)) draw_player_only(); else draw_ships();
         race_draw = 0;
-        {   /* mountains follow the camera heading, with sub-metre smoothing */
-            unsigned char s0 = track_scroll[cam_pos];
-            signed char ds = (signed char)(track_scroll[(cam_pos + 1) & TRACK_MASK] - s0);
-            sky_scroll = s0 + (signed char)((ds * (int)p_frac) >> 8);
-        }
         sound_frame(game_state != ST_COUNTDOWN || p_speed);
-        if (VCounter >= 0xC0) late_frames++;     /* logic overran into VBlank */
+
         SMS_waitForVBlank();
         frame_no++;
-        vram_busy = 1;
-        SMS_setBGScrollX(sky_scroll);
         spr_to_sat();
-        target = progress(p_lap, p_pos) - (SHIP_D + VID_START);
-        if (target > ts_step && ts_step < VID_STEPS - 1) ts_apply();
+        /* the camera trails the ship by SHIP_D metres; step at most 1 m/frame */
+        target = p_pos >= SHIP_D ? p_pos - SHIP_D : p_pos + lap_len - SHIP_D;
+        if (target != cam_pos) advance_camera();
         draw_hud();
-        vram_busy = 0;
-        if (split_missed) {          /* line IRQ fired while we were busy */
-            split_missed = 0; split_misses++;
-            if (VCounter < 0xC0) SMS_setBGScrollX(0);
-        }
+        /* a loop that spanned more than one frame = an overrun */
+        if ((unsigned int)(vbl_count - last_vbl) > 1) late_frames++;
+        last_vbl = vbl_count;
     }
 }
 
@@ -879,12 +1096,12 @@ void main(void)
 {
     SMS_useFirstHalfTilesforSprites(1);
     SMS_setSpriteMode(SPRITEMODE_NORMAL);
-    SMS_setLineInterruptHandler(&line_isr);
     SMS_setFrameInterruptHandler(&frame_isr);
     sound_stop();
     for (;;) {
         game_state = ST_TITLE;
         title_screen();
+        if (!track_select()) continue;
         race();
         results_screen();
     }

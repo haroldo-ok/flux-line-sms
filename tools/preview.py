@@ -1,9 +1,14 @@
-import sys, numpy as np
+#!/usr/bin/env python3
+"""preview.py frames.bin idx,idx,... out.png [track#]  -- frames in a track's palette"""
+import sys, json, numpy as np
 from PIL import Image
-sys.path.insert(0, 'tools'); from pal import BG, rgb8
-fn, idxs, out = sys.argv[1], [int(x) for x in sys.argv[2].split(',')], sys.argv[3]
-d = np.fromfile(fn, np.uint8); W, H = 256, 88
-lut = np.array([rgb8(c) for c in BG], np.uint8)
-ims = [lut[d[i*W*H:(i+1)*W*H].reshape(H, W)] for i in idxs]
-im = np.vstack([np.vstack([x, np.zeros((4, W, 3), np.uint8)]) for x in ims])
-Image.fromarray(im).resize((W*2, im.shape[0]*2), Image.NEAREST).save(out)
+W, H = 256, 160
+d = np.fromfile(sys.argv[1], np.uint8)
+idx = [int(x) for x in sys.argv[2].split(',')]
+t = int(sys.argv[4]) if len(sys.argv) > 4 else 0
+pal = json.load(open('out/pieces.json'))['tracks'][t]['pal']
+lut = np.array([[v * 85 for v in c] for c in pal], np.uint8)
+ims = [lut[d[i*W*H:(i+1)*W*H].reshape(H, W)] for i in idx]
+cols = 2
+rows = [np.hstack(ims[r:r+cols] + [np.zeros_like(ims[0])] * (cols - len(ims[r:r+cols]))) for r in range(0, len(ims), cols)]
+Image.fromarray(np.vstack(rows)).save(sys.argv[3])

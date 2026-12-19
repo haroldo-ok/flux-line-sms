@@ -1,11 +1,18 @@
-/* FLUXLINE offline track renderer.
+/* FLUXLINE offline piece renderer.
  *
- * Rasterizes the 3D polygon track (track_tris.bin) from every camera in
- * track_cams.bin into a 256x88 window of SMS palette indices, with a z-buffer,
- * near-plane clipping and 2x2 supersampling (resolved by majority vote so the
- * output stays pure flat palette indices -- what the tile encoder wants).
+ * Rasterizes every frame of every track piece (pieces_tris.bin, cameras in
+ * pieces_cams.bin) into a 256x160 window of SMS palette indices.
+ *  - full camera orientation (loops pitch it, corkscrews roll it)
+ *  - cylindrical projection (x = f*atan2(X,Z), y = H - f*Y/r), big triangles
+ *    subdivided so straight edges bend correctly
+ *  - sky / ground drawn per pixel from the ray's world elevation, so it rolls
+ *    and flips with the camera; a haze band at the horizon hides the draw-
+ *    distance cut
+ *  - only segments [k-4, k+DRAW] of the piece are drawn: the view never
+ *    depends on which piece comes next
+ *  - z-buffer, near-plane clipping, 2x2 supersampling resolved by majority
  *
- *   render tris.bin cams.bin frames.bin [first last]
+ *   render tris.bin cams.bin frames.bin
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,21 +20,24 @@
 #include <math.h>
 
 #define W 256
-#define H 88
+#define H 160
+#define HORIZON 72
 #define SS 2
 #define SW (W*SS)
 #define SH (H*SS)
 #define FOCAL 162.974661f
 #define NEAR 0.4f
-#define FAR 260.0f
-#define NSEG 2048
-#define GROUND 6
+#define DRAW 40
+#define MAXSEG 512
+#define MAXPIECE 32
 
-typedef struct { unsigned short seg; unsigned char col, far, lod, maxd; float v[9]; } Tri;
+enum { C_SKY_TOP = 2, C_SKY_MID = 3, C_SKY_LOW = 4, C_GROUND = 5, C_HAZE = 6 };
+
+typedef struct { unsigned short piece, seg; unsigned char col, far, lod, maxd; float v[9]; } Tri;
 typedef struct { float x, y, z; } V3;
 
 static Tri *tris; static int ntris;
-static int *seg_start, *seg_count;
+static int start[MAXPIECE * MAXSEG], count[MAXPIECE * MAXSEG];
 static float zbuf[SW*SH];
 static unsigned char cbuf[SW*SH];
 
@@ -36,7 +46,7 @@ static void proj(const V3 *p, float *sx, float *sy, float *iz)
     float r = sqrtf(p->x*p->x + p->z*p->z);
     *iz = 1.0f / r;
     *sx = (W/2 + FOCAL * atan2f(p->x, p->z)) * SS;
-    *sy = (0 - FOCAL * p->y / r) * SS;
+    *sy = (HORIZON - FOCAL * p->y / r) * SS;
 }
 
 static void tri_fill(const float *X, const float *Y, const float *IZ, unsigned char col)
@@ -64,7 +74,6 @@ static void tri_fill(const float *X, const float *Y, const float *IZ, unsigned c
     }
 }
 
-/* cylindrical projection bends straight edges: subdivide big triangles */
 static void tri_cyl(V3 a, V3 b, V3 c, unsigned char col, int depth)
 {
     float X[3], Y[3], IZ[3];
@@ -72,7 +81,7 @@ static void tri_cyl(V3 a, V3 b, V3 c, unsigned char col, int depth)
     float mx = fmaxf(fmaxf(X[0], X[1]), X[2]), nx = fminf(fminf(X[0], X[1]), X[2]);
     float my = fmaxf(fmaxf(Y[0], Y[1]), Y[2]), ny = fminf(fminf(Y[0], Y[1]), Y[2]);
     if (mx < 0 || nx > SW || my < 0 || ny > SH) return;
-    if (depth < 7 && (mx - nx > 20*SS || my - ny > 20*SS)) {
+    if (depth < 8 && (mx - nx > 20*SS || my - ny > 20*SS)) {
         V3 ab = {(a.x+b.x)/2, (a.y+b.y)/2, (a.z+b.z)/2};
         V3 bc = {(b.x+c.x)/2, (b.y+c.y)/2, (b.z+c.z)/2};
         V3 ca = {(c.x+a.x)/2, (c.y+a.y)/2, (c.z+a.z)/2};
@@ -83,81 +92,85 @@ static void tri_cyl(V3 a, V3 b, V3 c, unsigned char col, int depth)
     tri_fill(X, Y, IZ, col);
 }
 
-static void raster(V3 *p, int n, unsigned char col)
-{
-    for (int t = 1; t + 1 < n; t++) tri_cyl(p[0], p[t], p[t+1], col, 0);
-}
-
 int main(int argc, char **argv)
 {
-    if (argc < 4) { fprintf(stderr, "usage\n"); return 1; }
+    if (argc < 4) { fprintf(stderr, "usage: render tris cams frames\n"); return 1; }
     FILE *f = fopen(argv[1], "rb");
     fread(&ntris, 4, 1, f);
-    tris = malloc(sizeof(Tri) * ntris);
+    Tri *raw = malloc(sizeof(Tri) * ntris);
     for (int i = 0; i < ntris; i++) {
-        fread(&tris[i].seg, 2, 1, f); fread(&tris[i].col, 1, 4, f);
-        fread(tris[i].v, 4, 9, f);
+        fread(&raw[i].piece, 2, 1, f); fread(&raw[i].seg, 2, 1, f);
+        fread(&raw[i].col, 1, 4, f); fread(raw[i].v, 4, 9, f);
     }
     fclose(f);
-    /* bucket by segment */
-    seg_start = calloc(NSEG, sizeof(int)); seg_count = calloc(NSEG, sizeof(int));
-    for (int i = 0; i < ntris; i++) seg_count[tris[i].seg]++;
+    for (int i = 0; i < ntris; i++) count[raw[i].piece * MAXSEG + raw[i].seg]++;
     int acc = 0;
-    for (int s = 0; s < NSEG; s++) { seg_start[s] = acc; acc += seg_count[s]; }
-    Tri *sorted = malloc(sizeof(Tri) * ntris);
-    int *fill = calloc(NSEG, sizeof(int));
-    for (int i = 0; i < ntris; i++) { int s = tris[i].seg; sorted[seg_start[s] + fill[s]++] = tris[i]; }
-    free(tris); tris = sorted;
+    for (int b = 0; b < MAXPIECE * MAXSEG; b++) { start[b] = acc; acc += count[b]; }
+    tris = malloc(sizeof(Tri) * ntris);
+    int *fill = calloc(MAXPIECE * MAXSEG, sizeof(int));
+    for (int i = 0; i < ntris; i++) { int b = raw[i].piece * MAXSEG + raw[i].seg; tris[start[b] + fill[b]++] = raw[i]; }
 
     int ncam; f = fopen(argv[2], "rb"); fread(&ncam, 4, 1, f);
-    float *cams = malloc(20 * ncam); fread(cams, 20, ncam, f); fclose(f);
-    int first = argc > 4 ? atoi(argv[4]) : 0, last = argc > 5 ? atoi(argv[5]) : ncam - 1;
     FILE *out = fopen(argv[3], "wb");
-    unsigned char frame[W*H];
-    for (int fr = first; fr <= last; fr++) {
-        float cx = cams[fr*5], cy = cams[fr*5+1], cz = cams[fr*5+2], yaw = cams[fr*5+3];
-        int hs = ((int*)cams)[fr*5+4];
-        float fx = cosf(yaw), fz = sinf(yaw), rx = fz, rz = -fx;
-        for (int i = 0; i < SW*SH; i++) { zbuf[i] = 1.0f/FAR; cbuf[i] = GROUND; }
-        for (int ds = -4; ds < 190; ds++) {
-            int s = ((fr + ds) % NSEG + NSEG) % NSEG;
-            for (int k = 0; k < seg_count[s]; k++) {
-                Tri *t = &tris[seg_start[s] + k];
+    static unsigned char frame[W*H];
+    for (int fr = 0; fr < ncam; fr++) {
+        unsigned short pk[2]; float c[12];
+        fread(pk, 2, 2, f); fread(c, 4, 12, f);
+        int piece = pk[0], k = pk[1];
+        V3 pos = {c[0], c[1], c[2]}, rt = {c[3], c[4], c[5]}, up = {c[6], c[7], c[8]}, fw = {c[9], c[10], c[11]};
+        /* sky / ground per (sub)pixel from the ray's world elevation */
+        for (int y = 0; y < SH; y++) for (int x = 0; x < SW; x++) {
+            float th = ((x + 0.5f) / SS - W/2) / FOCAL;
+            float cy = -(((y + 0.5f) / SS) - HORIZON) / FOCAL;
+            float cx = sinf(th), cz = cosf(th);
+            float wy = cx*rt.y + cy*up.y + cz*fw.y;
+            float n = sqrtf(cx*cx + cy*cy + cz*cz);
+            float e = wy / n;
+            unsigned char col = e > 0.34f ? C_SKY_TOP : e > 0.12f ? C_SKY_MID : e > 0.0f ? C_SKY_LOW
+                              : e > -0.085f ? C_SKY_LOW : C_GROUND;   /* horizon glow runs down into the draw-distance cut */
+            cbuf[y*SW + x] = col; zbuf[y*SW + x] = 0.0f;
+        }
+        for (int ds = -4; ds < DRAW; ds++) {   /* segments [k-4, k+DRAW) */
+            int s = k + ds;
+            if (s < 0 || s >= MAXSEG) continue;
+            int b = piece * MAXSEG + s;
+            for (int q = 0; q < count[b]; q++) {
+                Tri *t = &tris[start[b] + q];
                 if (ds > t->maxd) continue;
                 unsigned char col = ds > t->lod ? t->far : t->col;
                 V3 in[3], poly[8]; int n = 0;
                 for (int v = 0; v < 3; v++) {
-                    float dx = t->v[v*3] - cx, dy = t->v[v*3+1] - cy, dz = t->v[v*3+2] - cz;
-                    in[v].x = dx*rx + dz*rz; in[v].y = dy; in[v].z = dx*fx + dz*fz;
+                    float dx = t->v[v*3] - pos.x, dy = t->v[v*3+1] - pos.y, dz = t->v[v*3+2] - pos.z;
+                    in[v].x = dx*rt.x + dy*rt.y + dz*rt.z;
+                    in[v].y = dx*up.x + dy*up.y + dz*up.z;
+                    in[v].z = dx*fw.x + dy*fw.y + dz*fw.z;
                 }
-                /* clip against z = NEAR */
                 for (int v = 0; v < 3; v++) {
-                    V3 a = in[v], b = in[(v+1)%3];
-                    int ain = a.z >= NEAR, bin = b.z >= NEAR;
+                    V3 a = in[v], bb = in[(v+1)%3];
+                    int ain = a.z >= NEAR, bin = bb.z >= NEAR;
                     if (ain) poly[n++] = a;
                     if (ain != bin) {
-                        float tt = (NEAR - a.z) / (b.z - a.z);
-                        V3 c = { a.x + (b.x-a.x)*tt, a.y + (b.y-a.y)*tt, NEAR };
-                        poly[n++] = c;
+                        float tt = (NEAR - a.z) / (bb.z - a.z);
+                        V3 cc = { a.x + (bb.x-a.x)*tt, a.y + (bb.y-a.y)*tt, NEAR };
+                        poly[n++] = cc;
                     }
                 }
-                if (n >= 3) raster(poly, n, col);
+                for (int tt = 1; tt + 1 < n; tt++) tri_cyl(poly[0], poly[tt], poly[tt+1], col, 0);
             }
         }
-        /* resolve 2x2 -> 1 by majority (ties: nearest-sample's colour = top-left) */
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-            unsigned char s[4]; int k = 0;
+            unsigned char s[4]; int kk = 0;
             for (int yy = 0; yy < SS; yy++) for (int xx = 0; xx < SS; xx++)
-                s[k++] = cbuf[(y*SS+yy)*SW + x*SS+xx];
+                s[kk++] = cbuf[(y*SS+yy)*SW + x*SS+xx];
             int best = s[0], bc = 0;
             for (int i = 0; i < 4; i++) {
-                int c = 0; for (int j = 0; j < 4; j++) c += s[j] == s[i];
-                if (c > bc) { bc = c; best = s[i]; }
+                int cn = 0; for (int j = 0; j < 4; j++) cn += s[j] == s[i];
+                if (cn > bc) { bc = cn; best = s[i]; }
             }
-            frame[y*W + x] = best; (void)hs;   /* store in nametable space */
+            frame[y*W + x] = best;
         }
         fwrite(frame, 1, W*H, out);
     }
-    fclose(out);
+    fclose(out); fclose(f);
     return 0;
 }

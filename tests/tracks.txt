@@ -1,0 +1,76 @@
+# Race every other circuit to the flag (thrust only): loops, corkscrews,
+# piece joins, lap counting, palettes, frame budget.
+symbols build/fluxline.noi
+run 120
+tap 1
+run 40
+
+echo [SOLAR RIFT]   (the select screen remembers the last circuit)
+tap right
+run 20
+expect cur_track == 1 w1
+expect cur_song_id == 2 w1
+tap 1
+waituntil game_state == 2 300 w1
+run 2
+expect cur_song_id == 2 w1
+hold 1
+waituntil pc_piece == 12 3000 w1
+run 80
+screenshot shots/t1_corkscrew.ppm
+waituntil game_state == 3 12000 w1
+expect late_frames < 60
+waituntil game_state == 4 600 w1
+hold none
+run 80
+tap 1
+waituntil game_state == 0 300 w1
+run 30
+tap 1
+run 40
+
+echo [GLACIER SPIRE]
+tap right
+run 20
+expect cur_track == 2 w1
+expect cur_song_id == 3 w1
+tap 1
+waituntil game_state == 2 300 w1
+run 2
+expect cur_song_id == 3 w1
+hold 1
+waituntil pc_piece == 11 3000 w1
+run 100
+screenshot shots/t2_loop.ppm
+waituntil pc_piece == 12 3000 w1
+run 60
+screenshot shots/t2_corkscrew.ppm
+waituntil game_state == 3 12000 w1
+expect late_frames < 60
+waituntil game_state == 4 600 w1
+hold none
+run 80
+tap 1
+waituntil game_state == 0 300 w1
+run 30
+tap 1
+run 40
+
+echo [VERDANT HELIX]
+tap right
+run 20
+expect cur_track == 3 w1
+expect cur_song_id == 4 w1
+tap 1
+waituntil game_state == 2 300 w1
+run 2
+expect cur_song_id == 4 w1
+hold 1
+waituntil pc_piece == 11 3000 w1
+run 100
+screenshot shots/t3_loop.ppm
+waituntil game_state == 3 12000 w1
+expect late_frames < 60
+expect pieces_played >= 38
+waituntil game_state == 4 600 w1
+screenshot shots/t3_results.ppm

@@ -1,6 +1,7 @@
 /* trackstream — runtime for tools/encode_nt.py's forward-only track stream.
  *
- * The 352 VRAM slots after VID_SLOT0 are a tile cache. Each step first
+ * The VRAM slots from VID_SLOT0 up are a tile cache (the first ones pinned
+ * with the junction view's tiles). Each step first
  * uploads the few genuinely new tiles into slots no cell is showing, then
  * rewrites runs of window nametable cells (2 bytes each, flip bits included).
  * Inside VBlank both go out unpaced; outside it a paced loop (28 cycles/byte)
@@ -11,27 +12,31 @@
 
 unsigned char ts_bank;
 unsigned int  ts_ofs;
-unsigned int  ts_step;
-unsigned char sbuf[VID_MAXSTEP + 4];
 
-/* display OFF: paint the starting state (all cached slots + window nametable) */
-void ts_load_start(void)
+/* display OFF: paint the junction view J -- the pinned tiles every piece
+ * relies on, plus J's nametable. Every piece starts (and ends) on J. */
+void ts_load_J(void)
 {
     const unsigned int *p = (const unsigned int *)0x8000;
-    unsigned int s, t;
-    for (s = 0; s < VID_CELLS; s++) {
-        SMS_mapROMBank(SNAP_BANK);
-        t = p[s];
-        if (t == 0xFFFF) continue;
+    unsigned int s, t, npin;
+    SMS_mapROMBank(J_BANK);
+    npin = p[0];
+    for (s = 0; s < npin; s++) {
+        SMS_mapROMBank(J_BANK);
+        t = p[1 + s];
         SMS_mapROMBank(DATA_BANK0 + (t >> 9));
         SMS_loadTiles((const void *)(0x8000 + ((t & 511) << 5)), VID_SLOT0 + s, 32);
     }
-    SMS_mapROMBank(SNAP_BANK);
+    SMS_mapROMBank(J_BANK);
     SMS_setNextTileatXY(0, WIN_TILE_Y);
-    for (s = 0; s < VID_CELLS; s++) SMS_setTile(p[VID_CELLS + s]);
-    ts_bank = STREAM_BANK;
-    ts_ofs = STREAM_OFS;
-    ts_step = 0;
+    for (s = 0; s < VID_CELLS; s++) SMS_setTile(p[1 + npin + s]);
+}
+
+/* point the cursor at the first step of a piece */
+void ts_begin(unsigned char piece)
+{
+    ts_bank = piece_bank[piece];
+    ts_ofs = piece_ofs[piece];
 }
 
 static void ts_apply_asm(void) __naked
@@ -40,21 +45,26 @@ static void ts_apply_asm(void) __naked
     ld   a, (_ts_bank)
     ld   (0xFFFF), a
     ld   hl, (_ts_ofs)
-    ld   a, (hl)
-    cp   #0xFF
+    ld   e, (hl)
+    inc  hl
+    ld   d, (hl)
+    inc  hl
+    ld   a, d
+    or   e
     jr   nz, 70001$
+    ; length 0: the stream continues at the start of the next bank
     ld   a, (_ts_bank)
     inc  a
     ld   (_ts_bank), a
     ld   (0xFFFF), a
     ld   hl, #0x8000
-    ld   a, (hl)
+    ld   e, (hl)
+    inc  hl
+    ld   d, (hl)
+    inc  hl
 70001$:
     ; parse in place (no copy): advance the cursor past this record now,
     ; re-map the stream bank after every tile upload
-    ld   e, a
-    ld   d, #0
-    inc  hl
     push hl
     add  hl, de
     ld   (_ts_ofs), hl
@@ -225,5 +235,4 @@ static void ts_apply_asm(void) __naked
 void ts_apply(void)
 {
     ts_apply_asm();
-    ts_step++;
 }

@@ -22,16 +22,15 @@
 #define SPR_OPP2_1 49
 #define SPR_OPP2_2 51
 #define FONT_HUD 52
-#define SKY0 72
-#define MTN0 77
-#define BAR0 93
-#define RACE_TILES 96
+#define BAR0 72
+#define RACE_TILES 75
 #define TITLE_UI0 251
 #define NUI 45
+#define THUMB_TILES 40
+#define THUMB_STRIDE 1296
 #define HUD_CHARS "0123456789LAPOSG!/:."
 #define UI_CHARS " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!/:.-'\"#"
-extern const unsigned char race_tiles[3072];
-extern const unsigned char ui_font[2880];
+extern const unsigned char race_tiles[2400];
 extern const unsigned char race_bg_pal[16];
 extern const unsigned char spr_pal[16];
 extern const unsigned int note_period[96];
