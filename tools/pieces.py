@@ -93,7 +93,7 @@ def seg_profile(L0, L1, fn):
 def piece_def(kind):
     """-> (length, rates fn, bank fn, extras)"""
     TAIL = 12
-    if kind in ('start', 'straight', 'boost_l', 'boost_r', 'boost_c'):
+    if kind in ('start', 'straight', 'boost_l', 'boost_r', 'boost_c', 'weapon_l', 'weapon_r', 'weapon_c'):
         return LEAD + 40, (lambda s: (0, 0, 0))
     if kind in ('left', 'right', 'hairpin_l', 'hairpin_r'):
         ang = math.pi / 2 if kind in ('left', 'right') else math.pi
@@ -125,28 +125,31 @@ def piece_def(kind):
     raise ValueError(kind)
 
 PIECES = ['start', 'straight', 'boost_l', 'boost_r', 'boost_c', 'left', 'right',
-          'hairpin_l', 'hairpin_r', 'sbend', 'hill', 'loop', 'corkscrew']
+          'hairpin_l', 'hairpin_r', 'sbend', 'hill', 'loop', 'corkscrew',
+          'weapon_l', 'weapon_r', 'weapon_c']
+WEAPON_LAT = {'weapon_l': -3.8, 'weapon_r': 3.8, 'weapon_c': 0.0}
+WPAD_S, WPAD_LEN = LEAD + 12, 6
 
 # ------------------------------------------------------------------ tracks
 TRACKS = [
     dict(name='NEON CAUSEWAY', sub='NIGHT CITY - 1 LOOP',
-         pieces=['start', 'boost_c', 'left', 'straight', 'loop', 'right', 'boost_l',
-                 'hairpin_l', 'sbend', 'hill', 'boost_r', 'right', 'straight', 'left'],
+         pieces=['start', 'boost_c', 'left', 'weapon_c', 'loop', 'right', 'boost_l',
+                 'hairpin_l', 'sbend', 'hill', 'boost_r', 'right', 'weapon_l', 'left'],
          pal=[(0,0,0),(3,3,3),(0,0,1),(1,0,2),(3,1,2),(0,1,1),(1,1,2),(1,1,1),
               (0,0,1),(2,0,0),(3,3,3),(3,3,0),(0,3,3),(0,1,3),(3,3,0),(3,0,2)]),
     dict(name='SOLAR RIFT', sub='DESERT DAY - CORKSCREW',
-         pieces=['start', 'straight', 'right', 'boost_r', 'corkscrew', 'left', 'hill',
-                 'hairpin_r', 'boost_c', 'sbend', 'left', 'hill', 'straight', 'right'],
+         pieces=['start', 'weapon_r', 'right', 'boost_r', 'corkscrew', 'left', 'hill',
+                 'hairpin_r', 'boost_c', 'sbend', 'left', 'hill', 'weapon_c', 'right'],
          pal=[(0,0,0),(3,3,3),(1,2,3),(2,3,3),(3,3,2),(2,1,0),(3,2,1),(1,1,1),
               (1,0,0),(3,1,0),(3,3,3),(2,0,0),(0,3,3),(0,1,2),(3,3,0),(2,0,0)]),
     dict(name='GLACIER SPIRE', sub='ICE FIELD - LOOP + CORKSCREW',
-         pieces=['start', 'boost_l', 'left', 'loop', 'straight', 'hairpin_r', 'corkscrew',
-                 'boost_r', 'left', 'sbend', 'right', 'straight', 'right'],
+         pieces=['start', 'boost_l', 'left', 'loop', 'weapon_l', 'hairpin_r', 'corkscrew',
+                 'boost_r', 'left', 'sbend', 'right', 'weapon_c', 'right'],
          pal=[(0,0,0),(3,3,3),(0,1,3),(1,2,3),(2,3,3),(2,3,3),(3,3,3),(1,1,2),
               (1,2,3),(0,1,2),(3,3,3),(0,3,3),(3,0,3),(1,0,2),(0,3,3),(0,2,3)]),
     dict(name='VERDANT HELIX', sub='JUNGLE DUSK - DOUBLE LOOP',
-         pieces=['start', 'boost_c', 'loop', 'right', 'corkscrew', 'hairpin_l', 'boost_r',
-                 'hill', 'left', 'loop', 'sbend', 'right', 'straight', 'hairpin_r'],
+         pieces=['start', 'boost_c', 'loop', 'right', 'weapon_r', 'corkscrew', 'hairpin_l', 'boost_r',
+                 'hill', 'left', 'loop', 'sbend', 'right', 'weapon_c', 'hairpin_r'],
          pal=[(0,0,0),(3,3,3),(0,1,0),(0,2,1),(2,3,1),(0,1,0),(1,2,1),(1,1,1),
               (0,1,0),(2,2,0),(3,3,3),(1,3,0),(3,0,3),(1,0,1),(3,3,0),(1,2,0)]),
 ]
@@ -273,6 +276,17 @@ def build_piece(pid, kind, seed):
             s = LEAD + 10 + c
             B.tri(s, C_BOOST, B.pt(s, lat - 1.3, 0.02), B.pt(s + 2, lat, 0.02), B.pt(s + 1, lat, 0.02))
             B.tri(s, C_BOOST, B.pt(s, lat + 1.3, 0.02), B.pt(s + 1, lat, 0.02), B.pt(s + 2, lat, 0.02))
+    if kind.startswith('weapon'):           # weapon pad: accent square, black diamond
+        lat = WEAPON_LAT[kind]
+        s0, s1 = WPAD_S, WPAD_S + WPAD_LEN
+        for s in range(s0, s1):
+            B.quad(s, C_ACCENT, B.pt(s, lat - 1.5, 0.01), B.pt(s, lat + 1.5, 0.01),
+                   B.pt(s + 1, lat + 1.5, 0.01), B.pt(s + 1, lat - 1.5, 0.01))
+        mid = (s0 + s1) / 2
+        B.quad(s0 + 1, C_BLACK, B.pt(s0 + 0.7, lat, 0.02), B.pt(mid, lat + 1.0, 0.02),
+               B.pt(s1 - 0.7, lat, 0.02), B.pt(mid, lat - 1.0, 0.02))
+        B.quad(s0 + 1, C_ACCENT, B.pt(s0 + 1.8, lat, 0.03), B.pt(mid, lat + 0.45, 0.03),
+               B.pt(s1 - 1.8, lat, 0.03), B.pt(mid, lat - 0.45, 0.03))
     if kind == 'start':                     # start/finish gate towers + overhead bar
         for side in (-1, 1):
             B.box(LINE_POS, LINE_POS, side * 9.5, 1.4, 1.4, 6.0, C_WHITE, C_ACCENT, C_BARRIER)
@@ -349,10 +363,17 @@ for pid, kind in enumerate(PIECES):
             struct.pack_into('<hhbb', rec, 8 + q * 6, x, y, lx, ly)
         side_out += rec
     curv = [int(max(-127, min(127, round(yawr[s] * 2048)))) for s in range(L)]
+    # along-track grade for gravity: sin(climb angle) * 126, even; odd = upside down
+    grade = []
+    for s_ in range(L):
+        g = int(max(-63, min(63, round(float(T[s_][1]) * 63)))) * 2
+        grade.append(g + (1 if float(N[s_][1]) < -0.25 else 0))
     pads = []
     if kind.startswith('boost'):
-        pads.append((LEAD + 10, {'boost_l': -3.8, 'boost_r': 3.8, 'boost_c': 0.0}[kind]))
-    info['pieces'].append(dict(kind=kind, len=L, frame0=frame0, curv=curv, pads=pads))
+        pads.append((LEAD + 10, {'boost_l': -3.8, 'boost_r': 3.8, 'boost_c': 0.0}[kind], 0))
+    if kind.startswith('weapon'):
+        pads.append((WPAD_S, WEAPON_LAT[kind], 1))
+    info['pieces'].append(dict(kind=kind, len=L, frame0=frame0, curv=curv, grade=grade, pads=pads))
     print(f'piece {pid:2d} {kind:10s} len {L:3d}  frames {frame0}..{frame0 + L - 1}'
           f'  end heading {math.degrees(math.atan2(T[L][0], T[L][2])):+6.1f}  '
           f'end elev {P[L][1]:+5.2f}  max elev {P[:L, 1].max():5.1f}')

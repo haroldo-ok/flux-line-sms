@@ -1,0 +1,27 @@
+# gravity: climbs bleed speed, drops give it back; too slow upside down = stall
+symbols build/fluxline.noi
+run 120
+tap 1
+run 40
+tap 1
+waituntil game_state == 2 300 w1
+hold 1
+# Neon Circuit piece 4 is the loop; at full thrust it is cleared cleanly
+waituntil pc_idx == 4 3000 w1
+run 90
+expect p_speed < 215
+# the drop pushes past the 228 top speed
+waituntil p_speed > 240 150
+waituntil pc_idx == 5 600 w1
+expect stalls == 0 w1
+# next lap: coast into the loop and the craft loses grip
+waituntil pc_idx == 3 4000 w1
+waituntil pc_idx == 4 3000 w1
+run 50
+hold none
+run 200
+expect stalls == 1 w1
+hold 1
+waituntil pc_idx == 5 3000 w1
+expect late_frames < 60
+expectpace 0

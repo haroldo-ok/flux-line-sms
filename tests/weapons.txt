@@ -1,0 +1,66 @@
+# Weapons: pads hand them out, UP fires, missiles home and connect,
+# shields block, mines and turbo work (fire = button 2, airbrake = Down), rivals fight back.
+symbols build/fluxline.noi
+run 120
+tap 1
+run 40
+tap 1
+waituntil game_state == 2 300 w1
+hold 1
+
+echo [1] pick up from the weapon pad on piece 4 (centre lane, 352 m)
+waituntil p_pos >= 340 900
+poke p_lat 0 w2
+poke p_latv 0 w2
+waituntil p_weapon != 0 120 w1
+screenshot shots/w1_pickup.ppm
+run 40
+
+echo [2] missile: fire with UP; it flies ahead and homes onto a rival
+poke p_weapon 1 w1
+run 2
+hold 1+2
+run 2
+hold 1
+expect shots_fired == 1 w1
+expect p_weapon == 0 w1
+run 6
+screenshot shots/w2_missile.ppm
+waituntil hits_dealt >= 1 400 w1
+run 4
+screenshot shots/w3_boom.ppm
+
+echo [3] shield: glows, then absorbs a hit
+poke p_weapon 3 w1
+run 2
+hold 1+2
+run 2
+hold 1
+expect p_shield > 200 w1
+screenshot shots/w4_shield.ppm
+
+echo [4] turbo: instant top speed
+run 260
+poke p_weapon 4 w1
+run 2
+hold 1+2
+run 2
+hold 1
+expect boost_timer > 150 w1
+expect p_speed >= 250
+
+echo [5] mines drop behind
+poke p_weapon 2 w1
+run 2
+hold 1+2
+run 2
+hold 1
+expect p_weapon == 0 w1
+
+echo [6] rivals use weapons too: race on and count the hits we take
+waituntil p_lap == 3 9000 w1
+print hits_taken w1
+print hits_dealt w1
+print ai_shots w1
+expect late_frames < 60
+expectpace 0

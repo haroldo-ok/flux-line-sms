@@ -47,14 +47,14 @@ def add_sprite(name, img):
 
 # player: three bank frames, 32x16
 for k, roll in enumerate((0.38, 0.0, -0.38)):        # left, centre, right
-    img, anc = render('player', 12, roll=roll, yaw=roll*0.25, outline=True)
-    ax, ay, box, lost = fit_anchor(img, anc, 32, 16)
+    img, anc = render('player', 12, roll=roll, yaw=roll*0.25, outline=True, hover=0.8, cast=True)
+    ax, ay, box, lost = fit_anchor(img, anc, 32, 24)
     add_sprite(f'PLAYER{k}', box)
 consts['PLAYER_AX'], consts['PLAYER_AY'] = ax, ay
 
 for o, lv in enumerate(('opp1', 'opp2', 'opp3')):
-    for sz, (d, w, h) in enumerate(((16, 24, 16), (28, 16, 8), (50, 8, 8))):
-        img, anc = render(lv, d, outline=(w > 16))
+    for sz, (d, w, h) in enumerate(((16, 24, 24), (24, 16, 16), (38, 8, 8))):
+        img, anc = render(lv, d, outline=(w > 16), hover=0.8, cast=(w > 8))
         ax, ay, box, lost = fit_anchor(img, anc, w, h)
         add_sprite(f'OPP{o}_{sz}', box)
         consts[f'OPP_AX{sz}'], consts[f'OPP_AY{sz}'] = ax, ay
@@ -74,10 +74,91 @@ for y in range(2, 6):
         bar_f[y*8+x] = 12
         bar_b[y*8+x] = 14
 tiles += [bar_e, bar_f, bar_b]
+
+# --------------------------------------------------------------- weapons art
+# sprite palette: 1 black 2 dgrey 3 lgrey 4 white 5 red 6 orange 8 yellow 13 cyan
+def pix(rows, cmap):
+    return np.array([[cmap[c] for c in r] for r in rows], np.uint8)
+SPR_CM = {'.': 0, 'k': 1, 'd': 2, 'l': 3, 'w': 4, 'r': 5, 'o': 6, 'y': 8, 'c': 13}
+missile = pix(["...kk...",
+               "..kwlk..",
+               "..klwk..",
+               ".kdlldk.",
+               ".kdwwdk.",
+               "..kook..",
+               "..kyyk..",
+               "...yy..."], SPR_CM)
+mine_a = pix(["..kkkk..",
+              ".kddddk.",
+              "kddrrddk",
+              "kdryyrdk",
+              "kdryyrdk",
+              "kddrrddk",
+              ".kddddk.",
+              "..kkkk.."], SPR_CM)
+mine_b = mine_a.copy(); mine_b[mine_b == 8] = 5; mine_b[mine_b == 5] = 5
+def burst(r_out, r_in, n_spikes, seed):
+    rng = np.random.default_rng(seed)
+    img = np.zeros((16, 16), np.uint8)
+    for y in range(16):
+        for x in range(16):
+            dx, dy = x - 7.5, y - 7.5
+            d = math.hypot(dx, dy); a = math.atan2(dy, dx)
+            edge = r_out * (0.75 + 0.25 * math.cos(n_spikes * a + seed)) + rng.uniform(-0.6, 0.6)
+            if d < edge:
+                img[y, x] = 4 if d < r_in * 0.5 else 8 if d < r_in else 6 if d < edge - 1.2 else 5
+    return img
+boom1 = burst(7.8, 5.0, 7, 1)
+boom2 = burst(7.6, 2.5, 5, 3)
+boom2[(boom2 == 4)] = 6
+boom2[::2, ::2][boom2[::2, ::2] == 5] = 0          # breaking up
+consts['SPR_MISSILE'] = len(tiles); tiles += img_tiles(missile)
+consts['SPR_MINE'] = len(tiles); tiles += img_tiles(mine_a) + img_tiles(mine_b)
+consts['SPR_BOOM'] = len(tiles); tiles += img_tiles(boom1) + img_tiles(boom2)
+prev += [missile, mine_a, mine_b, boom1, boom2]
+# HUD weapon icons, 16x8 BG tiles in the track palette's fixed roles:
+# 0 black, 1 white, 9 barrier, 12 boost, 14 accent
+BG_CM = {'.': 0, 'w': 1, 'b': 9, 'c': 12, 'a': 14}
+icons = [
+    ["................",   # missile
+     "..aa............",
+     ".aawwwwwwwwww...",
+     "aaawwwwwwwwwwwb.",
+     "aaawwwwwwwwwwwb.",
+     ".aawwwwwwwwww...",
+     "..aa............",
+     "................"],
+    ["................",   # mines x3
+     ".bb...bb...bb...",
+     "bwwb.bwwb.bwwb..",
+     "bwab.bwab.bwab..",
+     "bwwb.bwwb.bwwb..",
+     ".bb...bb...bb...",
+     "................",
+     "................"],
+    ["....aaaaaaa.....",   # shield
+     "...a.......a....",
+     "..a..wwwww..a...",
+     "..a..w...w..a...",
+     "..a..wwwww..a...",
+     "...a.......a....",
+     "....aaaaaaa.....",
+     "................"],
+    ["................",   # turbo
+     ".c..c...c..c....",
+     ".cc.cc..cc.cc...",
+     ".ccccccccccccc..",
+     ".cc.cc..cc.cc...",
+     ".c..c...c..c....",
+     "................",
+     "................"]]
+consts['HUD_ICON0'] = len(tiles)
+for ic in icons:
+    tiles += img_tiles(pix(ic, BG_CM))
 NRACE = len(tiles)
-assert NRACE <= 76, NRACE
+assert NRACE <= 124, NRACE
 consts['RACE_TILES'] = NRACE
-print(f'race tiles used: {NRACE}/96')
+print(f'race tiles used: {NRACE}/124')
 
 # --------------------------------------------------------------- UI font (full)
 UI_CHARS = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!/:.-'\"#"
@@ -253,12 +334,13 @@ with open(f'{GEN}/assets.h', 'w') as f:
     for k, v in consts.items(): f.write(f'#define {k} {v}\n')
     f.write(f'#define HUD_CHARS "{HUD_CHARS}"\n')
     f.write('#define UI_CHARS "' + UI_CHARS.replace('"', '\\"') + '"\n')
-    f.write(f'extern const unsigned char race_tiles[{len(race_bytes)}];\n')
+    f.write(f'#define RACE_TILES_BYTES {len(race_bytes)}\n')
     f.write('extern const unsigned char race_bg_pal[16];\nextern const unsigned char spr_pal[16];\n')
     f.write('#endif\n')
 with open(f'{GEN}/assets.c', 'w') as f:
     f.write('/* generated by tools/assets.py */\n#include "assets.h"\n')
-    f.write(carr('race_tiles', race_bytes))
+open('out/race_tiles.bin', 'wb').write(bytes(race_bytes))   # lives in the table bank
+with open(f'{GEN}/assets.c', 'a') as f:
     f.write(carr('race_bg_pal', bytes(sms_byte(c) for c in BG)))
     f.write(carr('spr_pal', bytes(sms_byte(c) for c in SPR_PAL)))
 
@@ -275,6 +357,6 @@ with open(f'{GEN}/assets.h', 'r+') as f:
 
 # previews
 lut = np.array([rgb8(c) for c in SPR_PAL], np.uint8); lut[0] = (70, 70, 70)
-row = np.hstack([np.pad(lut[p], ((0, 16 - p.shape[0]), (1, 1), (0, 0))) for p in prev])
+row = np.hstack([np.pad(lut[p], ((0, 24 - p.shape[0]), (1, 1), (0, 0))) for p in prev])
 Image.fromarray(row).resize((row.shape[1]*6, row.shape[0]*6), Image.NEAREST).save(f'{OUT}/sprites.png')
 open(f'{OUT}/bg_pal.bin', 'wb').write(bytes(sms_byte(c) for c in BG))

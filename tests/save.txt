@@ -1,0 +1,35 @@
+# battery save: a lap record and ghost survive a reset (cartridge RAM kept)
+symbols build/fluxline.noi
+run 120
+expect save_ok == 0 w1
+expect lap_record == 65535
+tap 1
+run 40
+tap up
+run 20
+expect tt_mode == 1 w1
+tap 1
+waituntil game_state == 2 300 w1
+hold 1
+waituntil game_state == 4 9000 w1
+hold none
+run 80
+tap 1
+waituntil game_state == 0 200 w1
+run 1
+reset
+run 120
+expect save_ok == 1 w1
+expect lap_record < 3000
+expect lap_record > 100
+tap 1
+run 40
+tap up
+run 20
+screenshot /tmp/save_select.ppm
+tap 1
+waituntil game_state == 2 300 w1
+hold 1
+waituntil p_lap == 1 600 w1
+expect gh_on == 1 w1
+expect gh_n > 100

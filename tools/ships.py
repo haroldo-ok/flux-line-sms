@@ -106,10 +106,15 @@ def shade(mat, normal, livery):
 
 
 def render(livery, dist, roll=0.0, yaw=0.0, ss=4, canvas=(96, 64), shadow=True,
-           outline=False):
+           outline=False, hover=None, cast=False):
     """Render one ship sitting on the road centre `dist` metres ahead of the
     camera. Returns (img uint8 HxW of palette idx, anchor (x,y)) where anchor
-    is the canvas pixel of the road point under the ship centre."""
+    is the canvas pixel of the road point under the ship centre.
+
+    cast=True: the craft floats `hover` m up and casts a shadow on the road --
+    a 50% checkerboard of black (the SMS has no transparency; a dither reads
+    as a see-through shadow), kept out of the hull and its outline."""
+    hv = HOVER if hover is None else hover
     W, H = canvas
     ax, ay = W // 2, H * 2 // 3            # anchor placement in the canvas
     Ws, Hs = W * ss, H * ss
@@ -124,7 +129,7 @@ def render(livery, dist, roll=0.0, yaw=0.0, ss=4, canvas=(96, 64), shadow=True,
 
     def xf(v):
         x, y, z = v
-        y += HOVER
+        y += hv
         # roll about the ship's long axis (around a pivot at hull mid height)
         y0 = y - 0.35
         x, y0 = x*cr - y0*sr, x*sr + y0*cr
@@ -160,7 +165,23 @@ def render(livery, dist, roll=0.0, yaw=0.0, ss=4, canvas=(96, 64), shadow=True,
         m = inside & (z > sub_z)
         sub_z[m] = z[m]; sub_c[m] = col
 
-    if shadow:   # soft-edged hover shadow on the road
+    smask = np.zeros((Hs, Ws), bool)
+    if cast:     # shadow footprint on the road (light from above, slightly left)
+        sy_px = []
+        for yy in range(Hs):
+            pass
+        pts = []
+        for k in range(20):
+            t = 2*math.pi*k/20
+            px_ = 0.15 + 0.95*SCALE*math.cos(t)
+            pz_ = 1.7*SCALE*math.sin(t)
+            px_, pz_ = px_*cy_ + pz_*sy_, -px_*sy_ + pz_*cy_
+            pts.append(proj(np.array([px_, road_y, dist + pz_])))
+        from matplotlib.path import Path as _P
+        poly = _P([(p[0], p[1]) for p in pts])
+        ys, xs = np.mgrid[0:Hs, 0:Ws]
+        smask = poly.contains_points(np.c_[xs.ravel() + 0.5, ys.ravel() + 0.5]).reshape(Hs, Ws)
+    if shadow and not cast:   # soft-edged hover shadow on the road
         pts = []
         for k in range(16):
             t = 2*math.pi*k/16
@@ -200,6 +221,10 @@ def render(livery, dist, roll=0.0, yaw=0.0, ss=4, canvas=(96, 64), shadow=True,
         edge[:, 1:] |= filled[:, :-1]; edge[:, :-1] |= filled[:, 1:]
         edge[1:, :] |= filled[:-1, :]
         out[edge & ~filled] = BLACK
+    if cast:
+        cov = smask.reshape(H, ss, W, ss).mean((1, 3)) >= 0.5
+        yy, xx = np.mgrid[0:H, 0:W]
+        out[cov & (out == 0) & (((xx + yy) & 1) == 0)] = BLACK
     return out, (ax, ay)
 
 

@@ -1,0 +1,51 @@
+# time trial: mode toggle, solo race, a ghost of the best lap, kept between races
+symbols build/fluxline.noi
+run 120
+tap 1
+run 40
+expect tt_mode == 0 w1
+tap up
+run 20
+expect tt_mode == 1 w1
+screenshot /tmp/tt_select.ppm
+tap 1
+waituntil game_state == 2 300 w1
+hold 1
+# lap 1: no ghost yet, no rivals, position 1/1
+waituntil p_lap == 1 600 w1
+expect gh_on == 0 w1
+expect p_place == 1 w1
+run 600
+expect rec_ok == 1 w1
+expect p_weapon == 0 w1
+# lap 2: the first lap became the ghost
+waituntil p_lap == 2 4000 w1
+expect gh_track == 0 w1
+expect gh_n > 100
+expect gh_on == 1 w1
+run 400
+screenshot /tmp/tt_ghost.ppm
+waituntil game_state == 3 9000 w1
+expect late_frames < 60
+waituntil game_state == 4 400 w1
+hold none
+expect new_record == 1 w1
+run 60
+screenshot /tmp/tt_results.ppm
+# second time trial on the same circuit: the ghost is there from lap 1
+tap 1
+waituntil game_state == 0 200 w1
+run 40
+tap 1
+waituntil game_state == 5 200 w1
+run 30
+expect tt_mode == 1 w1
+tap 1
+waituntil game_state == 2 300 w1
+hold 1
+waituntil p_lap == 1 600 w1
+expect gh_on == 1 w1
+run 300
+expect gh_on == 1 w1
+waituntil game_state == 3 9000 w1
+expectpace 0

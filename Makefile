@@ -29,12 +29,17 @@ assets:
 	python3 tools/assets.py
 	python3 tools/gen_tables.py out/pieces.json gen
 	python3 tools/music.py gen
-	python3 tools/encode_pieces.py out/pframes.bin out/pieces.json gen --slot0 76 --tile-y 2 --budget 16500
-	python3 tools/pack.py gen/video_blob.bin out/sidecar.bin out/title.bin out/thumbs.bin out/data_blob.bin gen/banks.h
+	python3 tools/encode_pieces.py out/pframes.bin out/pieces.json gen --slot0 124 --tile-y 2 --budget 14000
+	python3 tools/pack.py gen/video_blob.bin out/sidecar.bin out/title.bin out/thumbs.bin out/data_blob.bin gen/banks.h out/race_tiles.bin out/tables.bin
 
 playtest: fluxline.sms
 	$(DEVKIT)/bin/smstest fluxline.sms tests/playtest.txt
 	$(DEVKIT)/bin/smstest fluxline.sms tests/tracks.txt
+	$(DEVKIT)/bin/smstest fluxline.sms tests/weapons.txt
+	$(DEVKIT)/bin/smstest fluxline.sms tests/gravity.txt
+	$(DEVKIT)/bin/smstest fluxline.sms tests/timetrial.txt
+	$(DEVKIT)/bin/smstest fluxline.sms tests/save.txt
+	$(DEVKIT)/bin/smstest fluxline.sms tests/championship.txt
 
 clean:
 	rm -rf build fluxline.sms

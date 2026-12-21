@@ -1,0 +1,66 @@
+# championship: four circuits in order, points for every craft, standings, best score saved
+symbols build/fluxline.noi
+run 120
+tap 1
+run 40
+tap down
+run 20
+expect champ == 1 w1
+expect tt_mode == 0 w1
+screenshot /tmp/ch_select.ppm
+tap 1
+waituntil game_state == 2 400 w1
+expect champ_round == 0 w1
+expect cur_track == 0 w1
+hold 1
+waituntil game_state == 4 12000 w1
+hold none
+run 80
+screenshot /tmp/ch_res0.ppm
+tap 1
+waituntil game_state == 6 200 w1
+run 80
+screenshot /tmp/ch_std0.ppm
+tap 1
+waituntil game_state == 2 400 w1
+expect champ_round == 1 w1
+expect cur_track == 1 w1
+hold 1
+waituntil game_state == 4 12000 w1
+hold none
+run 80
+screenshot /tmp/ch_res1.ppm
+tap 1
+waituntil game_state == 6 200 w1
+run 80
+screenshot /tmp/ch_std1.ppm
+tap 1
+waituntil game_state == 2 400 w1
+expect champ_round == 2 w1
+expect cur_track == 2 w1
+hold 1
+waituntil game_state == 4 12000 w1
+hold none
+run 80
+screenshot /tmp/ch_res2.ppm
+tap 1
+waituntil game_state == 6 200 w1
+run 80
+screenshot /tmp/ch_std2.ppm
+tap 1
+waituntil game_state == 2 400 w1
+expect champ_round == 3 w1
+expect cur_track == 3 w1
+hold 1
+waituntil game_state == 4 12000 w1
+hold none
+run 80
+screenshot /tmp/ch_res3.ppm
+tap 1
+waituntil game_state == 6 200 w1
+run 80
+screenshot /tmp/ch_std3.ppm
+tap 1
+waituntil game_state == 0 400 w1
+expect cup_best > 3 w1
+expect late_frames < 60
